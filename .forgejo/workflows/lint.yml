@@ -14,7 +14,22 @@ on:
 
 jobs:
   validate:
-    uses: robotunderlord/forge-workflows/.forgejo/workflows/validate.yml@main
-    with:
-      chart_dir: ""       # no Helm chart to lint
-      python: true        # port/*.py → ruff + pydocstyle
+    # WHY A CLONE AND NOT `uses:` — Forgejo's ephemeral per-run actions token cannot read a
+    # cross-repo PRIVATE reusable, so this job died while RESOLVING the workflow: before any step
+    # ran, in 0 seconds, on every push. A 0-second failure looks like a config typo and gets
+    # scrolled past, so nothing was ever linted while the badges claimed otherwise. Authenticating
+    # the clone ourselves keeps every repo private and actually runs.
+    runs-on: [self-hosted, shire]
+    steps:
+      - uses: actions/checkout@v4
+        with: { fetch-depth: 0 }
+      - name: fetch central CI (forge-workflows)
+        run: |
+          git clone -q --depth 1 \
+            "http://gandalf:${{ secrets.GANDALF_FORGE_TOKEN }}@forgejo.forge.svc.cluster.local:3000/robotunderlord/forge-workflows.git" \
+            "$RUNNER_TEMP/fw"
+      - name: validate
+        env:
+          CHART_DIR: ""  # no Helm chart to lint
+          PYTHON: "true"  # port/*.py → ruff + pydocstyle
+        run: bash "$RUNNER_TEMP/fw/scripts/validate.sh"
