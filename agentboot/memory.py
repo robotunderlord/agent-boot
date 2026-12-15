@@ -133,10 +133,72 @@ class MemoryStore:
             raise MemoryUnavailable(f"embedder returned {got} dims, expected {self.dim}")
         return vectors[0]
 
+    def _checked(self, vector: Sequence[float]) -> list[float]:
+        """Accept a caller-computed vector only at this store's dimension (same space is the caller's promise)."""
+        if len(vector) != self.dim:
+            raise MemoryUnavailable(f"caller vector has {len(vector)} dims, expected {self.dim}")
+        return list(vector)
+
+    def sync_source(self, kind: str, uri: str, chunks: Sequence[str], *, src_hash: str | None = None,
+                    plane: str = "lab", owner: str | None = None,
+                    vectors: Sequence[Sequence[float]] | None = None) -> WriteResult:
+        """Make a file's CURRENT chunks exactly `chunks`, in one transaction - never deleting.
+
+        Unchanged chunks (same content hash) are kept; new ones are inserted; current chunks no longer present are
+        RETIRED (retired_at), so recall(as_of=earlier) still sees the file as it was. `vectors`, if given, must be the
+        caller's embeddings of `chunks` in this store's space; otherwise only the NEW chunks are embedded here.
+        """
+        chunks = [c for c in chunks if c.strip()]
+        if vectors is not None and len(vectors) != len(chunks):
+            raise ValueError("vectors must match chunks one to one")
+        self._refuse_remote()
+        result = WriteResult()
+        hashes = [content_hash(c) for c in chunks]
+        try:
+            with self._tx(f"sync {kind} {uri}") as cur:
+                cur.execute("""insert into mem_source (kind, uri, src_hash, plane, owner) values (%s, %s, %s, %s, %s)
+                               on conflict (kind, uri) do update set src_hash = excluded.src_hash, ingested_at = now()
+                               returning id""", (kind, uri, src_hash, plane, owner))
+                source_id = cur.fetchone()[0]
+                cur.execute("select id, content_hash from mem_chunk where source_id = %s and retired_at is null",
+                            (source_id,))
+                current = {h: cid for cid, h in cur.fetchall()}
+                new_ix = [i for i, h in enumerate(hashes) if h not in current]
+                if new_ix:
+                    try:
+                        if vectors is not None:
+                            new_vecs = [self._checked(vectors[i]) for i in new_ix]
+                        else:
+                            new_vecs = self.embed([chunks[i] for i in new_ix])
+                            if len(new_vecs) != len(new_ix) or any(len(v) != self.dim for v in new_vecs):
+                                raise MemoryUnavailable("embedder returned the wrong number or size of vectors")
+                        result.landed["embed"] = "ok"
+                    except Exception as exc:  # noqa: BLE001 - nothing will be written: the tx rolls back
+                        result.failed["embed"] = f"{type(exc).__name__}: {exc}"
+                        result.required_failed.add("embed")
+                        raise
+                    cur.execute("select coalesce(max(ix) + 1, 0) from mem_chunk where source_id = %s", (source_id,))
+                    next_ix = cur.fetchone()[0]
+                    for n, (i, vec) in enumerate(zip(new_ix, new_vecs)):
+                        cur.execute("""insert into mem_chunk (source_id, ix, content, content_hash, embedding)
+                                       values (%s, %s, %s, %s, %s::vector)""",
+                                    (source_id, next_ix + n, chunks[i], hashes[i], _vec(vec)))
+                gone = [cid for h, cid in current.items() if h not in set(hashes)]
+                if gone:
+                    cur.execute("update mem_chunk set retired_at = now() where id = any(%s)", (gone,))
+            result.landed["postgres"] = "ok"
+            result.refs.update({"source": str(source_id), "added": str(len(new_ix)), "kept": str(len(chunks) - len(new_ix)),
+                                "retired": str(len(gone))})
+        except Exception as exc:  # noqa: BLE001
+            if "embed" not in result.failed:
+                result.failed["postgres"] = f"{type(exc).__name__}: {exc}"
+                result.required_failed.add("postgres")
+        return result
+
     # ── write ───────────────────────────────────────────────────────────────────────────────────
     def remember(self, text: str, *, kind: str = "manual", uri: str | None = None, session_id: str | None = None,
                  seg_ix: int | None = None, plane: str = "lab", owner: str | None = None,
-                 summary: str | None = None) -> WriteResult:
+                 summary: str | None = None, vector: Sequence[float] | None = None) -> WriteResult:
         """Store a piece of text (a doc chunk, a session segment, a note). One transaction; dedups by content.
 
         A session segment (`session_id` + `seg_ix`) also gets its breadcrumb, `[[db:<session_id>#<seg_ix>]]`.
@@ -155,8 +217,9 @@ class MemoryStore:
             kind = "session"
 
         try:                                    # OUTSIDE the transaction: the only step that can half-happen.
-            vector = self._embed_one(text)
-            result.landed["embed"] = "ok"
+            supplied = vector is not None
+            vector = self._checked(vector) if supplied else self._embed_one(text)
+            result.landed["embed"] = "caller" if supplied else "ok"
         except Exception as exc:  # noqa: BLE001 - reported, and nothing is written
             result.failed["embed"] = f"{type(exc).__name__}: {exc}"
             result.required_failed.add("embed")
@@ -168,7 +231,8 @@ class MemoryStore:
                                on conflict (kind, uri) do update set kind = excluded.kind returning id""",
                             (kind, uri, plane, owner))
                 source_id = cur.fetchone()[0]
-                cur.execute("select id from mem_chunk where source_id = %s and content_hash = %s", (source_id, h))
+                cur.execute("select id from mem_chunk where source_id = %s and content_hash = %s and retired_at is null",
+                            (source_id, h))
                 row = cur.fetchone()
                 if row:
                     chunk_id, deduped = row[0], True
@@ -323,7 +387,8 @@ class MemoryStore:
             arms = []
             if "chunk" in kinds:
                 where = "s.plane = coalesce(%(plane)s, s.plane) and (%(sid)s::text is null or c.source_id in " \
-                        "(select id from mem_source where uri = 'session:' || %(sid)s))"
+                        "(select id from mem_source where uri = 'session:' || %(sid)s)) " \
+                        "and c.created_at <= %(at)s and (c.retired_at is null or c.retired_at > %(at)s)"
                 base = ("select 'chunk', c.id, c.content, s.kind, c.created_at, s.uri from mem_chunk c "
                         f"join mem_source s on s.id = c.source_id where {where}")
                 arms.append(base + " order by c.embedding <=> %(q)s::vector limit %(n)s")

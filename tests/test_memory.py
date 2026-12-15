@@ -178,3 +178,42 @@ def test_migrate_refuses_a_different_embedding_space(store):
     with pytest.raises(MemoryUnavailable, match="embedding space mismatch"):
         store.migrate_from_palantir()
     assert store.status()["chunks"] == 0
+
+
+def test_sync_source_keeps_adds_retires_and_never_deletes(store):
+    r1 = store.sync_source("doc", "vault/a.md", ["alpha para", "beta para", "gamma para"], src_hash="h1")
+    assert r1 and r1.refs["added"] == "3" and r1.refs["retired"] == "0"
+    before = datetime.now(timezone.utc)
+    r2 = store.sync_source("doc", "vault/a.md", ["alpha para", "beta para", "delta para"], src_hash="h2")
+    assert r2 and (r2.refs["kept"], r2.refs["added"], r2.refs["retired"]) == ("2", "1", "1")
+    texts_now = [h["text"] for h in store.recall("gamma para", k=10)]
+    assert "gamma para" not in texts_now and "delta para" in [h["text"] for h in store.recall("delta para", k=10)]
+    texts_then = [h["text"] for h in store.recall("gamma para", k=10, as_of=before)]
+    assert "gamma para" in texts_then                                                   # the file as it was
+    with store._tx("t") as cur:
+        cur.execute("select id from mem_chunk where content = 'gamma para'")
+        gid = cur.fetchone()[0]
+    assert [h["op"] for h in store.history("mem_chunk", gid)] == ["INSERT", "UPDATE"]  # retired, not deleted
+    r3 = store.sync_source("doc", "vault/a.md", ["alpha para", "beta para", "delta para"], src_hash="h2")
+    assert (r3.refs["added"], r3.refs["retired"]) == ("0", "0")                         # idempotent
+
+
+def test_sync_source_failed_embed_writes_nothing(store):
+    def broken(_t):
+        raise ConnectionError("down")
+    store.embed = broken
+    r = store.sync_source("doc", "vault/b.md", ["one", "two"])
+    assert not r and "embed" in r.required_failed
+    assert store.status()["sources"] == 0 and store.status()["chunks"] == 0
+
+
+def test_caller_vectors_used_and_checked(store):
+    vecs = fake_embed(["x para", "y para"])
+    r = store.sync_source("doc", "vault/c.md", ["x para", "y para"], vectors=vecs)
+    assert r and r.refs["added"] == "2"
+    with pytest.raises(ValueError):
+        store.sync_source("doc", "vault/c.md", ["x para"], vectors=vecs)                 # count mismatch
+    bad = store.sync_source("doc", "vault/d.md", ["z para"], vectors=[[0.1] * 10])
+    assert not bad                                                                        # wrong dimension refused
+    r2 = store.remember("session seg", session_id="s9", seg_ix=0, vector=fake_embed(["session seg"])[0])
+    assert r2 and r2.landed["embed"] == "caller"

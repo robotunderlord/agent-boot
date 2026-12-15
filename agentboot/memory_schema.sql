@@ -138,3 +138,13 @@ CREATE TRIGGER mem_history_append_only BEFORE UPDATE OR DELETE ON mem_history
 
 INSERT INTO mem_meta (key, value) VALUES ('schema_version', '1'), ('embed_dim', '768')
     ON CONFLICT (key) DO NOTHING;
+
+-- ── schema v2 (additive, idempotent - safe on live tables) ─────────────────────────────────────────────────
+-- A changed file RETIRES its old chunks instead of deleting them (never delete; recall(as_of) still sees them).
+-- Uniqueness of (source, content) and (source, ix) only holds among CURRENT chunks.
+ALTER TABLE mem_chunk ADD COLUMN IF NOT EXISTS retired_at timestamptz;
+ALTER TABLE mem_chunk DROP CONSTRAINT IF EXISTS mem_chunk_source_id_ix_key;
+ALTER TABLE mem_chunk DROP CONSTRAINT IF EXISTS mem_chunk_source_id_content_hash_key;
+CREATE UNIQUE INDEX IF NOT EXISTS mem_chunk_current_content ON mem_chunk (source_id, content_hash) WHERE retired_at IS NULL;
+CREATE INDEX IF NOT EXISTS mem_chunk_source ON mem_chunk (source_id) WHERE retired_at IS NULL;
+UPDATE mem_meta SET value = '2' WHERE key = 'schema_version' AND value = '1';
