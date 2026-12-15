@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agent-boot"
-version = "0.3.0"          # 0.x.y = pre-production; 1.0.0 when it goes to production
+version = "0.4.0"          # 0.x.y = pre-production; 1.0.0 when it goes to production
 description = "Three hook layers and a gated boot that make an AI agent obey the doctrine it already knows."
 requires-python = ">=3.10"
 license = "MIT"
@@ -19,6 +19,7 @@ keywords = ["ai-agent", "claude-code", "hooks", "boot", "verification"]
 # silent no-op write, so a seat without mongo reports INCOMPLETE instead of reporting success.
 [project.optional-dependencies]
 mongo = ["pymongo>=4.6", "mongoengine>=0.28"]
+postgres = ["psycopg[binary]>=3.2"]   # agentboot.memory (ADR-0001)
 
 [project.scripts]
 agent-boot = "agentboot.cli:main"
@@ -38,7 +39,7 @@ packages = ["agentboot"]
 # pip-installed agent-boot has no templates to install and `install` fails on a path that only
 # resolves from a source checkout - which is exactly how the first container run failed.
 [tool.setuptools.package-data]
-agentboot = ["templates/*.md"]
+agentboot = ["templates/*.md", "memory_schema.sql"]   # the memory schema ships too (ADR-0001)
 
 [tool.ruff]
 target-version = "py310"
