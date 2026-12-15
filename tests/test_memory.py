@@ -128,3 +128,53 @@ def test_history_is_append_only(store):
 
 def test_content_hash_normalises_whitespace():
     assert content_hash("a  b\nc") == content_hash("a b c")
+
+
+def _mini_palantir(store, model="nomic-embed-text"):
+    """Build a miniature live Red Book (palantir_*) in the test database."""
+    with store._tx("test palantir") as cur:
+        cur.execute("drop table if exists palantir_docs, palantir_sessions, palantir_meta")
+        cur.execute("create table palantir_meta (schema_version int, embed_model text, embed_dim int, "
+                    "created timestamptz not null default now())")
+        cur.execute("insert into palantir_meta values (1, %s, 768)", (model,))
+        cur.execute("create table palantir_docs (id bigserial primary key, path text, chunk_ix int, content text, "
+                    "embedding vector(768), updated timestamptz not null default now(), src_hash text, "
+                    "unique (path, chunk_ix))")
+        cur.execute("create table palantir_sessions (id bigserial primary key, session_id text, seg_ix int, "
+                    "ts timestamptz not null default now(), breadcrumb text, content text, embedding vector(768), "
+                    "unique (session_id, seg_ix))")
+        docs = [("vault/erebor.md", 0, "\n  Erebor  holds\tthe DB tier\n"), ("vault/erebor.md", 1, "backups go to minas"),
+                ("vault/dns.md", 0, "ns1 is barad-dur")]
+        for path, ix, text in docs:
+            cur.execute("insert into palantir_docs (path, chunk_ix, content, embedding, src_hash) "
+                        "values (%s, %s, %s, %s::vector, 'h')", (path, ix, text, _v(text)))
+        for sid, ix, summ, text in [("s1", 0, "vlan 10 move", "moved iot to vlan 10"),
+                                    ("s1", 1, "cam renumber", "cameras to vlan 4")]:
+            cur.execute("insert into palantir_sessions (session_id, seg_ix, breadcrumb, content, embedding) "
+                        "values (%s, %s, %s, %s, %s::vector)", (sid, ix, f"[[db:{sid}#{ix}]] {summ}", text, _v(text)))
+
+
+def _v(text):
+    from agentboot.memory import _vec
+    return _vec(fake_embed([text])[0])
+
+
+def test_migrate_from_palantir_is_complete_idempotent_and_hash_consistent(store):
+    _mini_palantir(store)
+    got = store.migrate_from_palantir()
+    assert got == {"docs_copied": 3, "sessions_copied": 2, "crumbs": 2, "palantir_docs": 3, "palantir_sessions": 2}
+    again = store.migrate_from_palantir()
+    assert again["docs_copied"] == again["sessions_copied"] == again["crumbs"] == 0       # idempotent
+    assert store.expand("[[db:s1#1]]")["summary"] == "cam renumber"
+    # the SQL hash matches Python's: remembering the same text into the same source dedups
+    r = store.remember("Erebor holds the DB tier", kind="doc", uri="vault/erebor.md")
+    assert r.landed["postgres"] == "dedup"
+    assert store.recall("backups go to minas")[0]["text"] == "backups go to minas"      # copied vectors work
+
+
+def test_migrate_refuses_a_different_embedding_space(store):
+    from agentboot.memory import MemoryUnavailable
+    _mini_palantir(store, model="some-other-model")
+    with pytest.raises(MemoryUnavailable, match="embedding space mismatch"):
+        store.migrate_from_palantir()
+    assert store.status()["chunks"] == 0
