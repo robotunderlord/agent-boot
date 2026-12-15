@@ -1,0 +1,15 @@
+Metadata-Version: 2.4
+Name: agent-boot
+Version: 0.3.0
+Summary: Three hook layers and a gated boot that make an AI agent obey the doctrine it already knows.
+Author-email: Eric Erdmann <eric.erdmann79@gmail.com>
+License-Expression: MIT
+Keywords: ai-agent,claude-code,hooks,boot,verification
+Requires-Python: >=3.10
+License-File: LICENSE
+Provides-Extra: mongo
+Requires-Dist: pymongo>=4.6; extra == "mongo"
+Requires-Dist: mongoengine>=0.28; extra == "mongo"
+Provides-Extra: postgres
+Requires-Dist: psycopg[binary]>=3.2; extra == "postgres"
+Dynamic: license-file

@@ -1,0 +1,7 @@
+
+[mongo]
+pymongo>=4.6
+mongoengine>=0.28
+
+[postgres]
+psycopg[binary]>=3.2
