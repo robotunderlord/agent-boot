@@ -252,6 +252,56 @@ class MemoryStore:
             if cur.rowcount != 1:
                 raise ValueError(f"fact {fact_id} does not exist or is already invalidated")
 
+    def migrate_from_palantir(self, *, expect_model: str = "nomic-embed-text") -> dict:
+        """Copy the live Red Book (palantir_docs + palantir_sessions, same database) into mem_* in ONE transaction.
+
+        Additive and idempotent: palantir_* is only READ and stays the rollback; rows already migrated are skipped.
+        The vectors are copied as-is, which is only valid in the SAME embedding space - so palantir_meta must name
+        `expect_model` at this store's dimension, or the migration refuses before touching anything.
+        """
+        with self._tx("migrate from palantir") as cur:
+            cur.execute("select embed_model, embed_dim from palantir_meta order by created desc limit 1")
+            row = cur.fetchone()
+            if row is None or row[0] != expect_model or int(row[1]) != self.dim:
+                raise MemoryUnavailable(f"embedding space mismatch: palantir_meta={row}, expected "
+                                        f"{expect_model}/{self.dim} - copying vectors would be wrong; re-embed instead")
+            cur.execute("""insert into mem_source (kind, uri, src_hash, plane)
+                           select 'doc', path, max(src_hash), 'lab' from palantir_docs group by path
+                           on conflict (kind, uri) do nothing""")
+            cur.execute("""insert into mem_chunk (source_id, ix, content, content_hash, embedding, created_at)
+                           select s.id, d.chunk_ix, d.content, encode(sha256(convert_to(
+                                      btrim(regexp_replace(d.content, '\\s+', ' ', 'g')), 'UTF8')), 'hex'),
+                                  d.embedding, d.updated
+                           from palantir_docs d join mem_source s on s.kind = 'doc' and s.uri = d.path
+                           where d.embedding is not null
+                           on conflict do nothing""")
+            docs = cur.rowcount
+            cur.execute("""insert into mem_source (kind, uri, plane)
+                           select distinct 'session', 'session:' || session_id, 'lab' from palantir_sessions
+                           on conflict (kind, uri) do nothing""")
+            cur.execute("""insert into mem_chunk (source_id, ix, content, content_hash, embedding, created_at)
+                           select s.id, p.seg_ix, p.content, encode(sha256(convert_to(
+                                      btrim(regexp_replace(p.content, '\\s+', ' ', 'g')), 'UTF8')), 'hex'),
+                                  p.embedding, p.ts
+                           from palantir_sessions p
+                           join mem_source s on s.kind = 'session' and s.uri = 'session:' || p.session_id
+                           where p.embedding is not null
+                           on conflict do nothing""")
+            sessions = cur.rowcount
+            cur.execute("""insert into mem_crumb (chunk_id, session_id, seg_ix, summary)
+                           select c.id, p.session_id, p.seg_ix,
+                                  nullif(btrim(regexp_replace(p.breadcrumb, '^\\[\\[db:[^]]*\\]\\]\\s*', '')), '')
+                           from palantir_sessions p
+                           join mem_source s on s.kind = 'session' and s.uri = 'session:' || p.session_id
+                           join mem_chunk c on c.source_id = s.id and c.ix = p.seg_ix
+                           on conflict do nothing""")
+            crumbs = cur.rowcount
+            cur.execute("""select (select count(*) from palantir_docs where embedding is not null),
+                                  (select count(*) from palantir_sessions where embedding is not null)""")
+            src_docs, src_sessions = cur.fetchone()
+        return {"docs_copied": docs, "sessions_copied": sessions, "crumbs": crumbs,
+                "palantir_docs": src_docs, "palantir_sessions": src_sessions}
+
     # ── read ────────────────────────────────────────────────────────────────────────────────────
     def recall(self, query: str, *, k: int = 8, plane: str | None = None, session_id: str | None = None,
                as_of: datetime | None = None, include_proposed: bool = False,
